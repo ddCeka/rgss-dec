@@ -47,7 +47,11 @@ fn create_sample_project(root: &Path) {
     fs::create_dir_all(root.join("Data")).unwrap();
     fs::create_dir_all(root.join("Graphics/Titles")).unwrap();
 
-    fs::write(root.join("Data/Actors.rvdata2"), b"\x04\x08[\x06o:\x0eRPG::Actor").unwrap();
+    fs::write(
+        root.join("Data/Actors.rvdata2"),
+        b"\x04\x08[\x06o:\x0eRPG::Actor",
+    )
+    .unwrap();
     fs::write(
         root.join("Graphics/Titles/Title.png"),
         b"\x89PNG\r\n\x1a\nFAKEPNGDATA123456789",
@@ -101,16 +105,13 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
         String::from_utf8_lossy(&list_out.stderr)
     );
     let list_stdout = String::from_utf8_lossy(&list_out.stdout);
-    assert!(list_stdout.contains("Num   |Offset  |Name                                      |Size Bytes|Key"));
+    assert!(list_stdout
+        .contains("Num   |Offset  |Name                                      |Size Bytes|Key"));
     assert!(list_stdout.contains("Data\\Actors.rvdata2"));
     assert!(list_stdout.contains("Graphics\\Titles\\Title.png"));
 
     // 3. Direct drag-and-drop invocation (`rgssd <archive> -p`) extracts into archive's directory
-    let dnd_out = rgssd_cmd()
-        .arg(&archive_path)
-        .arg("-p")
-        .output()
-        .unwrap();
+    let dnd_out = rgssd_cmd().arg(&archive_path).arg("-p").output().unwrap();
     assert!(
         dnd_out.status.success(),
         "drag-and-drop unpack failed: {}",
@@ -135,10 +136,7 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
     );
 
     // 4. Running drag-and-drop again reports Overwrite
-    let overwrite_out = rgssd_cmd()
-        .arg(&archive_path)
-        .output()
-        .unwrap();
+    let overwrite_out = rgssd_cmd().arg(&archive_path).output().unwrap();
     assert!(overwrite_out.status.success());
     let overwrite_stdout = String::from_utf8_lossy(&overwrite_out.stdout);
     assert!(overwrite_stdout.contains("[1/2] Overwrite:"));

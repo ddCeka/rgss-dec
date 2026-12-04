@@ -6,9 +6,7 @@ use std::process;
 
 use bstr::{BStr, ByteSlice};
 use regex::bytes::Regex;
-use rgssd::{
-    is_ignored_pack_file, is_safe_rel_path, RGSSArchive, RGSSArchiveEntry, TermColors,
-};
+use rgssd::{is_ignored_pack_file, is_safe_rel_path, RGSSArchive, RGSSArchiveEntry, TermColors};
 use walkdir::WalkDir;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -41,7 +39,10 @@ fn print_usage(colors: &TermColors) {
         "    {}repack{}    {}<folder> <archive> [<template>] [-s|--suppress]{}\n",
         colors.ok, colors.reset, colors.accent, colors.reset
     );
-    println!("{}Direct / C-Compatible Shortcuts:{}", colors.bold, colors.reset);
+    println!(
+        "{}Direct / C-Compatible Shortcuts:{}",
+        colors.bold, colors.reset
+    );
     println!(
         "    {}rgssd{} {}<archive> [-o <dir>] [-p] [-s] [-i|--info]{}",
         colors.file, colors.reset, colors.accent, colors.reset
@@ -212,7 +213,10 @@ fn parse_flags<'a>(raw_args: &'a [String], start_idx: usize) -> io::Result<Parse
             "-o" | "--output" => {
                 i += 1;
                 let dir = raw_args.get(i).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "Missing directory after -o/--output")
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Missing directory after -o/--output",
+                    )
                 })?;
                 parsed.output_dir = Some(dir.as_str());
             }
@@ -256,7 +260,10 @@ fn perform_unpack(
         1
     };
 
-    println!("{}----------------------------------------{}", colors.muted, colors.reset);
+    println!(
+        "{}----------------------------------------{}",
+        colors.muted, colors.reset
+    );
     println!(
         "{}Extract{} {}{}{} files {}(RGSS v{}){}",
         colors.bold,
@@ -276,7 +283,10 @@ fn perform_unpack(
         out_dir.display(),
         colors.reset
     );
-    println!("{}----------------------------------------{}", colors.muted, colors.reset);
+    println!(
+        "{}----------------------------------------{}",
+        colors.muted, colors.reset
+    );
 
     let mut buf = vec![0; 16 * 1024];
     for (i, entry) in matching.iter().enumerate() {
@@ -355,7 +365,10 @@ fn perform_pack_from_dir(
             let rel_str = rel_path.to_str().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Non-UTF-8 file path cannot be packed: {}", rel_path.display()),
+                    format!(
+                        "Non-UTF-8 file path cannot be packed: {}",
+                        rel_path.display()
+                    ),
                 )
             })?;
             let size: u32 = entry.metadata()?.len().try_into().map_err(|_| {
@@ -424,7 +437,10 @@ fn write_packed_archive(
         1
     };
 
-    println!("{}----------------------------------------{}", colors.muted, colors.reset);
+    println!(
+        "{}----------------------------------------{}",
+        colors.muted, colors.reset
+    );
     println!(
         "{}Packing{}  {}{}{} files {}(RGSS v{}){}",
         colors.bold,
@@ -444,7 +460,10 @@ fn write_packed_archive(
         archive_path.display(),
         colors.reset
     );
-    println!("{}----------------------------------------{}", colors.muted, colors.reset);
+    println!(
+        "{}----------------------------------------{}",
+        colors.muted, colors.reset
+    );
 
     let mut file = BufWriter::new(File::create(archive_path)?);
     archive.write_header(&mut file)?;
@@ -510,7 +529,9 @@ fn run(colors: &TermColors) -> io::Result<()> {
             }
 
             let archive_path = Path::new(flags.positional[0]);
-            let chosen_out = flags.output_dir.or_else(|| flags.positional.get(1).copied());
+            let chosen_out = flags
+                .output_dir
+                .or_else(|| flags.positional.get(1).copied());
             let out_dir = build_output_dir(archive_path, chosen_out);
 
             let filter = flags
