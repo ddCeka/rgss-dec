@@ -289,7 +289,10 @@ impl RGSSArchive {
             }
 
             let offset_u32 = u32::try_from(offset).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "Archive offset exceeds 4GB limit")
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Archive offset exceeds 4GB limit",
+                )
             })?;
 
             r.seek(SeekFrom::Current(i64::from(size)))?;
