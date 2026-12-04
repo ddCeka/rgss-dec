@@ -1,16 +1,18 @@
 [package]
 name = "rgssd"
 version = "2.0.0"
-edition = "2024"
+edition = "2021"
+description = "CLI tool to manipulate rgssad/rgss2a/rgss3a archives"
 
 [dependencies]
-bstr = "1.11.3"
-byteorder = "1.5.0"
-regex = "1.11.1"
-walkdir = "2.5.0"
+bstr = "1.11"
+byteorder = "1.5"
+regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
+walkdir = "2.5"
 
 [profile.release]
+opt-level = 3
 lto = true
 codegen-units = 1
-panic = 'unwind'
 strip = true
+panic = "abort"
