@@ -4,7 +4,7 @@ use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process;
 
-use bstr::{BStr, ByteSlice};
+use bstr::ByteSlice;
 use regex::bytes::Regex;
 use rgssd::{RGSSArchive, RGSSArchiveEntry, TermColors, is_ignored_pack_file, is_safe_rel_path};
 use walkdir::WalkDir;
@@ -64,11 +64,7 @@ fn str_right(src: &str, max_chars: usize) -> &str {
         src
     } else {
         let skip = char_count - max_chars;
-        let start_byte = src
-            .char_indices()
-            .nth(skip)
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
+        let start_byte = src.char_indices().nth(skip).map_or(0, |(idx, _)| idx);
         &src[start_byte..]
     }
 }
@@ -101,7 +97,7 @@ fn dump_info(archive: &RGSSArchive, colors: &TermColors) {
     for (i, entry) in archive.entries.iter().enumerate() {
         let display = entry.name.to_str_lossy();
         let clip_name = str_right(&display, 42);
-        let name_highlight = colors.format_highlighted_name(BStr::new(clip_name), 42);
+        let name_highlight = colors.format_highlighted_name(clip_name, 42);
 
         println!(
             "{}{:>6}{}|{}{:08X}{}|{}{}|{}{:<10}{}|{}{:08X}{}",
@@ -137,7 +133,7 @@ fn build_output_dir(archive_path: &Path, output_arg: Option<&str>) -> PathBuf {
         let out_path = Path::new(out);
         if out.starts_with('/')
             || out.starts_with('\\')
-            || (out.len() > 1 && out.as_bytes()[1] == b':')
+            || out.as_bytes().get(1) == Some(&b':')
             || out_path.is_absolute()
         {
             return out_path.to_path_buf();
@@ -159,7 +155,7 @@ fn create_project_file(archive_path: &Path, out_dir: &Path, colors: &TermColors)
     let ext = archive_path
         .extension()
         .and_then(OsStr::to_str)
-        .map(|s| s.to_ascii_lowercase());
+        .map(str::to_ascii_lowercase);
 
     let (proj_name, proj_content) = match ext.as_deref() {
         Some("rgssad") => ("Game.rxproj", "RPGXP 1.02"),

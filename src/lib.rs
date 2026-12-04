@@ -51,27 +51,32 @@ impl TermColors {
 
     #[must_use]
     pub fn highlight_name(&self, name: &BStr) -> String {
-        self.format_highlighted_name(name, 0)
+        let display = name.to_str_lossy();
+        match display.rfind(['\\', '/']) {
+            Some(idx) => {
+                let (dir_part, file_part) = display.split_at(idx + 1);
+                format!(
+                    "{}{}{}{}{}",
+                    self.dir, dir_part, self.file, file_part, self.reset
+                )
+            }
+            None => format!("{}{}{}", self.file, display, self.reset),
+        }
     }
 
-    /// Formats a relative file path with distinct directory and filename colors,
-    /// optionally right-padding to `pad_width` visible characters (matching C `rgss_format_highlighted_name`).
     #[must_use]
-    pub fn format_highlighted_name(&self, name: &BStr, pad_width: usize) -> String {
-        let display = name.to_str_lossy();
-        let raw_len = display.chars().count();
-        let rem = pad_width.saturating_sub(raw_len);
-        let padding = " ".repeat(rem);
-
+    pub fn format_highlighted_name(&self, display: &str, pad_width: usize) -> String {
+        let visible_len = display.chars().count();
+        let padding = " ".repeat(pad_width.saturating_sub(visible_len));
         match display.rfind(['\\', '/']) {
             Some(idx) => {
                 let (dir_part, file_part) = display.split_at(idx + 1);
                 format!(
                     "{}{}{}{}{}{}",
-                    self.dir, dir_part, self.file, file_part, padding, self.reset
+                    self.dir, dir_part, self.file, file_part, self.reset, padding
                 )
             }
-            None => format!("{}{}{}{}", self.file, display, padding, self.reset),
+            None => format!("{}{}{}{}", self.file, display, self.reset, padding),
         }
     }
 }
@@ -153,20 +158,20 @@ fn run_codec(
         }
         let buf = &mut buf[..read];
 
-        let mut chunks = buf.chunks_exact_mut(4);
-        for word in &mut chunks {
-            let val = u32::from_le_bytes(word.try_into().unwrap()) ^ advance_magic(&mut magic);
-            word.copy_from_slice(&val.to_le_bytes());
+        let (words, tail) = buf.as_chunks_mut::<4>();
+        for word in words {
+            let val = u32::from_le_bytes(*word) ^ advance_magic(&mut magic);
+            *word = val.to_le_bytes();
         }
 
         let tail_mask = magic.to_le_bytes();
-        for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+        for (i, b) in tail.iter_mut().enumerate() {
             *b ^= tail_mask[i];
         }
 
-        let read_u32 = u32::try_from(read).unwrap_or(u32::MAX);
-        size -= read_u32;
-        total_processed += read_u32;
+        let processed = u32::try_from(read).unwrap_or(u32::MAX);
+        size -= processed;
+        total_processed += processed;
         output.write_all(buf)?;
     }
 
@@ -289,10 +294,7 @@ impl RGSSArchive {
             }
 
             let offset_u32 = u32::try_from(offset).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Archive offset exceeds 4GB limit",
-                )
+                io::Error::new(io::ErrorKind::InvalidData, "Archive offset exceeds 4GB")
             })?;
 
             r.seek(SeekFrom::Current(i64::from(size)))?;
@@ -328,9 +330,8 @@ impl RGSSArchive {
 
             let mut name = vec![0; name_len as usize];
             r.read_exact(&mut name)?;
-            let xor_bytes = xor.to_le_bytes();
             for (i, b) in name.iter_mut().enumerate() {
-                *b ^= xor_bytes[i % 4];
+                *b ^= xor.to_le_bytes()[i % 4];
             }
 
             if u64::from(offset).saturating_add(u64::from(size)) > file_size {
@@ -376,7 +377,7 @@ impl RGSSArchive {
         let mut offset = 8u32;
         let mut magic = RGSS_V1_INITIAL_KEY;
         for entry in &mut self.entries {
-            let name_len = u32::try_from(entry.name.len()).map_err(|_| {
+            let name_len: u32 = entry.name.len().try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "Entry name exceeds 4GB")
             })?;
             w.write_u32::<LE>(name_len ^ advance_magic(&mut magic))?;
@@ -410,7 +411,7 @@ impl RGSSArchive {
         // 8-byte header + 4-byte seed + 16-byte table terminator = 28 bytes overhead
         let mut offset = 28u32;
         for entry in &self.entries {
-            let name_len = u32::try_from(entry.name.len()).map_err(|_| {
+            let name_len: u32 = entry.name.len().try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "Entry name exceeds 4GB")
             })?;
             offset = offset
@@ -424,9 +425,7 @@ impl RGSSArchive {
         for (i, entry) in self.entries.iter_mut().enumerate() {
             entry.offset = offset;
             if entry.magic == 0 {
-                let idx = u32::try_from(i).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "Too many archive entries")
-                })?;
+                let idx = u32::try_from(i).unwrap_or(0);
                 entry.magic = idx
                     .wrapping_add(1)
                     .wrapping_mul(0x1337)
@@ -445,9 +444,8 @@ impl RGSSArchive {
         w.write_u32::<LE>(magic)?;
 
         let xor = magic.wrapping_mul(9).wrapping_add(3);
-        let xor_bytes = xor.to_le_bytes();
         for entry in &self.entries {
-            let name_len = u32::try_from(entry.name.len()).map_err(|_| {
+            let name_len: u32 = entry.name.len().try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "Entry name exceeds 4GB")
             })?;
             w.write_u32::<LE>(entry.offset ^ xor)?;
@@ -456,7 +454,7 @@ impl RGSSArchive {
             w.write_u32::<LE>(name_len ^ xor)?;
             let mut name = entry.name.clone();
             for (i, b) in name.iter_mut().enumerate() {
-                *b ^= xor_bytes[i % 4];
+                *b ^= xor.to_le_bytes()[i % 4];
             }
             w.write_all(&name)?;
         }
@@ -506,7 +504,7 @@ mod tests {
     #[test]
     fn test_rgss_v1_roundtrip() {
         let payload_a = b"Hello RPG Maker XP!";
-        let payload_b = b"1234567890123";
+        let payload_b = b"1234567890123"; // 13 bytes (tests non-4-byte-aligned tail)
 
         let mut archive = RGSSArchive {
             version: 1,
