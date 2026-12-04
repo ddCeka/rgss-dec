@@ -116,7 +116,7 @@ fn dump_info(archive: &RGSSArchive, colors: &TermColors) {
             entry.size,
             colors.muted,
             colors.ok,
-            entry.key,
+            entry.magic,
             colors.reset
         );
     }
