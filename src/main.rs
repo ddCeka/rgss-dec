@@ -6,7 +6,7 @@ use std::process;
 
 use bstr::{BStr, ByteSlice};
 use regex::bytes::Regex;
-use rgssd::{is_ignored_pack_file, is_safe_rel_path, RGSSArchive, RGSSArchiveEntry, TermColors};
+use rgssd::{RGSSArchive, RGSSArchiveEntry, TermColors, is_ignored_pack_file, is_safe_rel_path};
 use walkdir::WalkDir;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");

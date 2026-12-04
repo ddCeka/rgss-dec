@@ -105,8 +105,10 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
         String::from_utf8_lossy(&list_out.stderr)
     );
     let list_stdout = String::from_utf8_lossy(&list_out.stdout);
-    assert!(list_stdout
-        .contains("Num   |Offset  |Name                                      |Size Bytes|Key"));
+    assert!(
+        list_stdout
+            .contains("Num   |Offset  |Name                                      |Size Bytes|Key")
+    );
     assert!(list_stdout.contains("Data\\Actors.rvdata2"));
     assert!(list_stdout.contains("Graphics\\Titles\\Title.png"));
 
@@ -197,13 +199,15 @@ fn test_repack_direct_and_template_modes() {
     let template_repacked = tmp.path().join("TemplateRepack.rgss3a");
 
     // Create initial archive
-    assert!(rgssd_cmd()
-        .args(["pack", "-s"])
-        .arg(&src_dir)
-        .arg(&template_archive)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        rgssd_cmd()
+            .args(["pack", "-s"])
+            .arg(&src_dir)
+            .arg(&template_archive)
+            .status()
+            .unwrap()
+            .success()
+    );
 
     // Modify source file before repacking
     fs::write(
@@ -233,13 +237,15 @@ fn test_repack_direct_and_template_modes() {
 
     // Unpack template-repacked archive and verify updated payload
     let verify_dir = tmp.path().join("verified");
-    assert!(rgssd_cmd()
-        .args(["unpack", "-s"])
-        .arg(&template_repacked)
-        .arg(&verify_dir)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        rgssd_cmd()
+            .args(["unpack", "-s"])
+            .arg(&template_repacked)
+            .arg(&verify_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
 
     assert_eq!(
         fs::read(verify_dir.join("Data/Actors.rvdata2")).unwrap(),

@@ -2,7 +2,7 @@ use std::env;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 
 use bstr::{BStr, BString, ByteSlice};
-use byteorder::{ReadBytesExt as _, WriteBytesExt as _, LE};
+use byteorder::{LE, ReadBytesExt as _, WriteBytesExt as _};
 
 const E_INVALID_HEADER: &str = "Invalid header";
 const E_UNSUPPORTED_VERSION: &str = "Unsupported version";
