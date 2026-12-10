@@ -23,7 +23,7 @@ A fast, lightweight command-line tool written in **Rust (Edition 2024)** to insp
 
 ```bash
 git clone https://github.com/ddCeka/rgss-dec.git
-cd rgssd
+cd rgss-dec
 cargo build --release
 ```
 
