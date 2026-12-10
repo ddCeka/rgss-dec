@@ -2,13 +2,15 @@
 name = "rgssd"
 version = "2.1.0"
 edition = "2024"
+authors = ["ddCeka"]
 description = "CLI tool to manipulate rgssad/rgss2a/rgss3a archives"
+license = "MIT"
 
 [dependencies]
 bstr = "1.11"
 byteorder = "1.5"
 regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
-walkdir = "2.5"
+walkdir = "3.1"
 
 [profile.release]
 opt-level = 3
