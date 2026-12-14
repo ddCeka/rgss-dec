@@ -1,13 +1,30 @@
+use std::borrow::Cow;
 use std::env;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 
 use bstr::{BStr, BString, ByteSlice};
+use encoding_rs::{SHIFT_JIS, WINDOWS_1252};
 
 const E_INVALID_HEADER: &str = "Invalid header";
 const E_UNSUPPORTED_VERSION: &str = "Unsupported version";
 const RGSS_V1_INITIAL_KEY: u32 = 0xDEAD_CAFE;
 const RGSS_V3_DEFAULT_SEED: u32 = 0x0397_5A21;
 const MAX_ENTRY_NAME_LEN: u32 = 4096;
+
+#[must_use]
+pub fn decode_entry_name(raw: &[u8]) -> Cow<'_, str> {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return Cow::Borrowed(s);
+    }
+
+    let (decoded, _, had_errors) = SHIFT_JIS.decode(raw);
+    if !had_errors {
+        return decoded;
+    }
+
+    let (latin1, _, _) = WINDOWS_1252.decode(raw);
+    latin1
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TermColors {
@@ -50,7 +67,7 @@ impl TermColors {
 
     #[must_use]
     pub fn highlight_name(&self, name: &BStr) -> String {
-        let display = name.to_str_lossy();
+        let display = decode_entry_name(name.as_bytes());
         match display.rfind(['\\', '/']) {
             Some(idx) => {
                 let (dir_part, file_part) = display.split_at(idx + 1);
@@ -80,8 +97,6 @@ impl TermColors {
     }
 }
 
-/// Blocks empty paths, ASCII control characters, leading slashes, Windows drive letters,
-/// and `..` path traversal segments.
 #[must_use]
 pub fn is_safe_rel_path(rel_path: &[u8]) -> bool {
     if rel_path.is_empty() {
@@ -105,7 +120,6 @@ pub fn is_safe_rel_path(rel_path: &[u8]) -> bool {
     true
 }
 
-/// Skips dotfiles, RGSS archives, and RPG Maker project files during directory packing.
 #[must_use]
 pub fn is_ignored_pack_file(name: &str) -> bool {
     if name.starts_with('.') {
@@ -210,7 +224,8 @@ impl RGSSArchiveEntry {
                 io::ErrorKind::UnexpectedEof,
                 format!(
                     "Incomplete file {} ({processed}/{} bytes)",
-                    self.name, self.size
+                    decode_entry_name(self.name.as_bytes()),
+                    self.size
                 ),
             ));
         }
@@ -225,7 +240,8 @@ impl RGSSArchiveEntry {
                 io::ErrorKind::UnexpectedEof,
                 format!(
                     "Short read packing {} ({processed}/{} bytes)",
-                    self.name, self.size
+                    decode_entry_name(self.name.as_bytes()),
+                    self.size
                 ),
             ));
         }
@@ -304,7 +320,7 @@ impl RGSSArchive {
             if offset.saturating_add(u64::from(size)) > file_size {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Entry {} exceeds archive bounds", BStr::new(&name)),
+                    format!("Entry {} exceeds archive bounds", decode_entry_name(&name)),
                 ));
             }
 
@@ -352,7 +368,7 @@ impl RGSSArchive {
             if u64::from(offset).saturating_add(u64::from(size)) > file_size {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Entry {} exceeds archive bounds", BStr::new(&name)),
+                    format!("Entry {} exceeds archive bounds", decode_entry_name(&name)),
                 ));
             }
 
@@ -367,7 +383,6 @@ impl RGSSArchive {
     }
 
     pub fn write_header(&self, mut w: impl Write) -> io::Result<()> {
-        // RPG Maker XP (.rgssad) and VX (.rgss2a) both use header version byte 1
         let header_version = match self.version {
             1 | 2 => 1,
             3 => 3,
@@ -428,7 +443,6 @@ impl RGSSArchive {
     }
 
     fn write_entries_rgss3a(&mut self, mut w: impl Write) -> io::Result<()> {
-        // 8-byte header + 4-byte seed + 16-byte table terminator = 28 bytes overhead
         let mut offset = 28u32;
         for entry in &self.entries {
             let name_len: u32 = entry.name.len().try_into().map_err(|_| {
@@ -493,10 +507,25 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn test_legacy_filename_decoding() {
+        assert_eq!(
+            decode_entry_name("Graphics/魔法.png".as_bytes()),
+            "Graphics/魔法.png"
+        );
+
+        let sjis_bytes = b"Graphics/\x96\x82\x96\x40.png";
+        assert_eq!(decode_entry_name(sjis_bytes), "Graphics/魔法.png");
+
+        let win1252_bytes = b"Audio/SE/Caf\xE9.ogg";
+        assert_eq!(decode_entry_name(win1252_bytes), "Audio/SE/Café.ogg");
+    }
+
+    #[test]
     fn test_path_traversal_validation() {
         assert!(is_safe_rel_path(b"Data/Actors.rxdata"));
         assert!(is_safe_rel_path(b"Graphics\\Titles\\Title.png"));
         assert!(is_safe_rel_path(b"Data/..hidden/file.txt"));
+        assert!(is_safe_rel_path(b"Graphics/\x96\x82\x96\x40.png"));
 
         assert!(!is_safe_rel_path(b""));
         assert!(!is_safe_rel_path(b"Data/bad\nname.txt"));
@@ -537,7 +566,7 @@ mod tests {
     #[test]
     fn test_rgss_v1_roundtrip() {
         let payload_a = b"Hello RPG Maker XP!";
-        let payload_b = b"1234567890123"; // 13 bytes (tests non-4-byte-aligned tail)
+        let payload_b = b"1234567890123";
 
         let mut archive = RGSSArchive {
             version: 1,

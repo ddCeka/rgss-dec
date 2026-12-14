@@ -8,7 +8,10 @@ use std::process;
 
 use bstr::ByteSlice;
 use regex::bytes::Regex;
-use rgssd::{RGSSArchive, RGSSArchiveEntry, TermColors, is_ignored_pack_file, is_safe_rel_path};
+use rgssd::{
+    RGSSArchive, RGSSArchiveEntry, TermColors, decode_entry_name, is_ignored_pack_file,
+    is_safe_rel_path,
+};
 use terminal_size::{Width, terminal_size};
 use walkdir::WalkDir;
 
@@ -110,7 +113,6 @@ fn ensure_file(path: impl AsRef<Path>) -> io::Result<File> {
     File::create(path)
 }
 
-/// Keeps at most `max_chars` characters from the right, prepending `..` when truncated.
 fn str_right_ellipsis(src: &str, max_chars: usize) -> String {
     let char_count = src.chars().count();
     if char_count <= max_chars {
@@ -124,7 +126,6 @@ fn str_right_ellipsis(src: &str, max_chars: usize) -> String {
     format!("..{}", &src[start_byte..])
 }
 
-/// Renders a responsive archive entry table (adapting to terminal width + compact mode) with footer.
 fn dump_info(archive: &RGSSArchive, colors: &TermColors) {
     let term_w = get_terminal_width();
     let num_w = count_digits(archive.entries.len().saturating_sub(1)).max(3);
@@ -198,7 +199,7 @@ fn dump_info(archive: &RGSSArchive, colors: &TermColors) {
     let mut total_bytes = 0u64;
     for (i, entry) in archive.entries.iter().enumerate() {
         total_bytes += u64::from(entry.size);
-        let display = entry.name.to_str_lossy();
+        let display = decode_entry_name(entry.name.as_bytes());
         let clip_name = str_right_ellipsis(&display, name_w);
         let name_highlight = colors.format_highlighted_name(&clip_name, name_w);
 
@@ -256,7 +257,6 @@ fn dump_info(archive: &RGSSArchive, colors: &TermColors) {
     );
 }
 
-/// Resolves the output directory relative to the archive unless an absolute path is supplied.
 fn build_output_dir(archive_path: &Path, output_arg: Option<&str>) -> PathBuf {
     if let Some(out) = output_arg {
         let out_path = Path::new(out);
@@ -314,12 +314,13 @@ fn archive_entry_to_disk_path(base_dir: &Path, entry_name: &[u8]) -> io::Result<
             io::ErrorKind::InvalidData,
             format!(
                 "Unsafe path traversal detected in entry: {}",
-                entry_name.as_bstr()
+                decode_entry_name(entry_name)
             ),
         ));
     }
 
-    let rel = entry_name.to_str_lossy().replace('\\', "/");
+    let decoded = decode_entry_name(entry_name);
+    let rel = decoded.replace('\\', "/");
     Ok(base_dir.join(rel))
 }
 
@@ -443,14 +444,22 @@ fn scan_directory_entries(dir_path: &Path) -> io::Result<Vec<RGSSArchiveEntry>> 
                 io::ErrorKind::InvalidInput,
                 format!(
                     "Case-insensitive filename collision: {} vs {}",
-                    pair[0].name.as_bstr(),
-                    pair[1].name.as_bstr()
+                    decode_entry_name(pair[0].name.as_bytes()),
+                    decode_entry_name(pair[1].name.as_bytes())
                 ),
             ));
         }
     }
 
     Ok(entries)
+}
+
+fn entry_matches_filter(entry_name: &[u8], re: &Regex) -> bool {
+    if re.is_match(entry_name) {
+        return true;
+    }
+    let decoded = decode_entry_name(entry_name);
+    re.is_match(decoded.as_bytes())
 }
 
 fn perform_unpack(
@@ -469,7 +478,7 @@ fn perform_unpack(
     let matching: Vec<&RGSSArchiveEntry> = archive
         .entries
         .iter()
-        .filter(|e| filter.is_none_or(|re| re.is_match(&e.name)))
+        .filter(|e| filter.is_none_or(|re| entry_matches_filter(&e.name, re)))
         .collect();
 
     let file_count = matching.len();
@@ -611,9 +620,9 @@ fn perform_repack_with_template(
     let mut seen_upper = HashSet::with_capacity(template.entries.len());
     let mut final_entries = Vec::with_capacity(disk_entries.len().max(template.entries.len()));
 
-    // 1. Preserve template order and original encryption keys for existing files
     for mut tmpl_entry in template.entries {
-        let upper = tmpl_entry.name.to_ascii_uppercase();
+        let decoded_key = decode_entry_name(tmpl_entry.name.as_bytes()).to_ascii_uppercase();
+        let upper = decoded_key.into_bytes();
         if let Some(disk_entry) = disk_map.get(&upper) {
             tmpl_entry.size = disk_entry.size;
             seen_upper.insert(upper);
@@ -622,13 +631,12 @@ fn perform_repack_with_template(
             eprintln!(
                 "{}Warning: Skipping template entry missing from disk: {}{}",
                 colors.warn,
-                tmpl_entry.name.as_bstr(),
+                decode_entry_name(tmpl_entry.name.as_bytes()),
                 colors.reset
             );
         }
     }
 
-    // 2. Append any newly added files found in dir_path that weren't in the template
     let mut added_count = 0usize;
     for disk_entry in disk_entries {
         let upper = disk_entry.name.to_ascii_uppercase();
@@ -714,7 +722,8 @@ fn write_packed_archive(
                 width = digits
             );
         }
-        let rel = entry.name.to_str_lossy().replace('\\', "/");
+        let decoded = decode_entry_name(entry.name.as_bytes());
+        let rel = decoded.replace('\\', "/");
         let mut src = BufReader::new(File::open(dir_path.join(rel))?);
         entry.write(&mut buf, &mut file, &mut src)?;
         total_bytes += u64::from(entry.size);
@@ -881,7 +890,6 @@ fn run(colors: &TermColors) -> io::Result<()> {
                 perform_pack_from_dir(dir_path, archive_path, None, flags.suppress, colors)?;
             }
         }
-        // C-compatible direct invocation: `rgssd <archive> [-o <dir>] [-f <regex>] [-p] [-s] [-i|--info]`
         Some(_) => {
             let flags = parse_flags(&args, 1)?;
             if flags.positional.len() != 1 {

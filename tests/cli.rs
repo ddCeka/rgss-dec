@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// Zero-dependency RAII temporary directory for isolated integration tests.
 struct TempDir {
     path: PathBuf,
 }
@@ -38,7 +37,6 @@ impl Drop for TempDir {
 
 fn rgssd_cmd() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgssd"));
-    // Force plain ASCII output and deterministic 80-col width for assertions
     cmd.env("NO_COLOR", "1").env("COLUMNS", "80");
     cmd
 }
@@ -58,10 +56,39 @@ fn create_sample_project(root: &Path) {
     )
     .unwrap();
 
-    // Ignored files that pack/repack must skip
     fs::write(root.join(".gitignore"), b"*.rgss3a\n").unwrap();
     fs::write(root.join("Game.rvproj2"), b"RPGVXAce 1.00").unwrap();
     fs::write(root.join("Old.rgss3a"), b"RGSSAD\0\x03").unwrap();
+}
+
+const fn step_magic(magic: &mut u32) -> u32 {
+    std::mem::replace(magic, magic.wrapping_mul(7).wrapping_add(3))
+}
+
+fn build_raw_rgss1_archive(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut out = Vec::from(&b"RGSSAD\0\x01"[..]);
+    let mut magic: u32 = 0xDEAD_CAFE;
+
+    for (name, data) in entries {
+        let name_len = u32::try_from(name.len()).unwrap();
+        out.extend_from_slice(&(name_len ^ step_magic(&mut magic)).to_le_bytes());
+        for &b in *name {
+            out.push(b ^ (step_magic(&mut magic) & 0xFF) as u8);
+        }
+
+        let size = u32::try_from(data.len()).unwrap();
+        out.extend_from_slice(&(size ^ step_magic(&mut magic)).to_le_bytes());
+
+        let mut data_magic = magic;
+        for chunk in data.chunks(4) {
+            let mask = step_magic(&mut data_magic).to_le_bytes();
+            for (i, &b) in chunk.iter().enumerate() {
+                out.push(b ^ mask[i]);
+            }
+        }
+    }
+
+    out
 }
 
 #[test]
@@ -74,7 +101,6 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
 
     let archive_path = archive_dir.join("Game.rgss3a");
 
-    // 1. Pack directory into RGSS3 archive
     let pack_out = rgssd_cmd()
         .args(["pack"])
         .arg(&src_dir)
@@ -93,7 +119,6 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
     assert!(!pack_stdout.contains("Game.rvproj2"));
     assert!(!pack_stdout.contains(".gitignore"));
 
-    // 2. Verify `list` formatted 5-column table output & summary footer
     let list_out = rgssd_cmd()
         .args(["list"])
         .arg(&archive_path)
@@ -111,7 +136,6 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
     assert!(list_stdout.contains("Graphics\\Titles\\Title.png"));
     assert!(list_stdout.contains("Total: 2 files |"));
 
-    // 3. Verify compact mode on narrow terminals (< 58 cols)
     let compact_out = rgssd_cmd()
         .env("COLUMNS", "45")
         .args(["list"])
@@ -122,7 +146,6 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
     assert!(compact_stdout.contains("Num|Name"));
     assert!(!compact_stdout.contains("|Offset"));
 
-    // 4. Direct drag-and-drop invocation (`rgssd <archive> -p`) extracts into archive's directory
     let dnd_out = rgssd_cmd().arg(&archive_path).arg("-p").output().unwrap();
     assert!(
         dnd_out.status.success(),
@@ -133,7 +156,6 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
     assert!(dnd_stdout.contains("Extract 2 files (RGSS v3)"));
     assert!(dnd_stdout.contains("[1/2] Create   :"));
 
-    // Verify extracted files and generated RPG Maker VX Ace project file
     assert_eq!(
         fs::read(archive_dir.join("Data/Actors.rvdata2")).unwrap(),
         b"\x04\x08[\x06o:\x0eRPG::Actor"
@@ -147,7 +169,6 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
         "RPGVXAce 1.00"
     );
 
-    // 5. Running drag-and-drop again reports Overwrite
     let overwrite_out = rgssd_cmd().arg(&archive_path).output().unwrap();
     assert!(overwrite_out.status.success());
     let overwrite_stdout = String::from_utf8_lossy(&overwrite_out.stdout);
@@ -164,7 +185,6 @@ fn test_unpack_subcommand_relative_and_regex_filter() {
 
     let archive_path = work_dir.join("Game.rgss2a");
 
-    // Pack RGSS2 archive silently with `-s` and verify header byte is 1
     let pack_out = rgssd_cmd()
         .args(["pack", "-s"])
         .arg(&src_dir)
@@ -176,8 +196,6 @@ fn test_unpack_subcommand_relative_and_regex_filter() {
     let raw_bytes = fs::read(&archive_path).unwrap();
     assert_eq!(&raw_bytes[..8], b"RGSSAD\0\x01");
 
-    // Unpack with relative output folder (`extracted` -> resolved relative to `work_dir`)
-    // and regex filter matching only `.png` via `-f`
     let unpack_out = rgssd_cmd()
         .args(["unpack"])
         .arg(&archive_path)
@@ -200,6 +218,94 @@ fn test_unpack_subcommand_relative_and_regex_filter() {
 }
 
 #[test]
+fn test_legacy_shift_jis_and_windows_1252_archive_flow() {
+    let tmp = TempDir::new("legacy_encodings");
+    let legacy_archive = tmp.path().join("Legacy.rgssad");
+
+    let sjis_name = b"Graphics\\\x96\x82\x96\x40.png";
+    let win1252_name = b"Audio\\SE\\Caf\xE9.ogg";
+
+    let raw_archive = build_raw_rgss1_archive(&[
+        (sjis_name, b"SJIS_PNG_BYTES"),
+        (win1252_name, b"WIN1252_OGG_BYTES"),
+    ]);
+    fs::write(&legacy_archive, &raw_archive).unwrap();
+
+    let list_out = rgssd_cmd()
+        .args(["list"])
+        .arg(&legacy_archive)
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_stdout.contains("Graphics\\魔法.png"));
+    assert!(list_stdout.contains("Audio\\SE\\Café.ogg"));
+    assert!(!list_stdout.contains('\u{FFFD}'));
+
+    let filtered_dir = tmp.path().join("filtered");
+    let filter_out = rgssd_cmd()
+        .args(["unpack", "-s"])
+        .arg(&legacy_archive)
+        .arg(&filtered_dir)
+        .args(["-f", "魔法"])
+        .output()
+        .unwrap();
+    assert!(filter_out.status.success());
+    assert_eq!(
+        fs::read(filtered_dir.join("Graphics/魔法.png")).unwrap(),
+        b"SJIS_PNG_BYTES"
+    );
+    assert!(!filtered_dir.join("Audio/SE/Café.ogg").exists());
+
+    let full_dir = tmp.path().join("full");
+    assert!(
+        rgssd_cmd()
+            .args(["unpack", "-s"])
+            .arg(&legacy_archive)
+            .arg(&full_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        fs::read(full_dir.join("Audio/SE/Café.ogg")).unwrap(),
+        b"WIN1252_OGG_BYTES"
+    );
+
+    fs::write(full_dir.join("Graphics/魔法.png"), b"UPDATED_SJIS_PNG").unwrap();
+    let repacked_legacy = tmp.path().join("RepackedLegacy.rgssad");
+    assert!(
+        rgssd_cmd()
+            .args(["repack", "-s"])
+            .arg(&full_dir)
+            .arg(&repacked_legacy)
+            .arg(&legacy_archive)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let verify_dir = tmp.path().join("verify_legacy");
+    assert!(
+        rgssd_cmd()
+            .args(["unpack", "-s"])
+            .arg(&repacked_legacy)
+            .arg(&verify_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        fs::read(verify_dir.join("Graphics/魔法.png")).unwrap(),
+        b"UPDATED_SJIS_PNG"
+    );
+    assert_eq!(
+        fs::read(verify_dir.join("Audio/SE/Café.ogg")).unwrap(),
+        b"WIN1252_OGG_BYTES"
+    );
+}
+
+#[test]
 fn test_repack_direct_and_template_modes_with_added_and_removed_files() {
     let tmp = TempDir::new("repack_modes");
     let src_dir = tmp.path().join("src");
@@ -209,7 +315,6 @@ fn test_repack_direct_and_template_modes_with_added_and_removed_files() {
     let direct_repacked = tmp.path().join("DirectRepack.rgss3a");
     let template_repacked = tmp.path().join("TemplateRepack.rgss3a");
 
-    // Create initial archive
     assert!(
         rgssd_cmd()
             .args(["pack", "-s"])
@@ -220,7 +325,6 @@ fn test_repack_direct_and_template_modes_with_added_and_removed_files() {
             .success()
     );
 
-    // Modify one file, delete another, and add a brand-new translation patch file
     fs::write(
         src_dir.join("Data/Actors.rvdata2"),
         b"MODIFIED_ACTOR_DATA_LONGER_PAYLOAD",
@@ -229,7 +333,6 @@ fn test_repack_direct_and_template_modes_with_added_and_removed_files() {
     fs::remove_file(src_dir.join("Graphics/Titles/Title.png")).unwrap();
     fs::write(src_dir.join("Data/Patch.rvdata2"), b"NEW_PATCH_FILE").unwrap();
 
-    // 1. Direct repack mode (2 positional args: alias of pack)
     let direct_status = rgssd_cmd()
         .args(["repack", "-s"])
         .arg(&src_dir)
@@ -238,7 +341,6 @@ fn test_repack_direct_and_template_modes_with_added_and_removed_files() {
         .unwrap();
     assert!(direct_status.success());
 
-    // 2. Template repack mode (3 positional args: preserves original keys, warns on missing, appends new)
     let tmpl_out = rgssd_cmd()
         .args(["repack"])
         .arg(&src_dir)
@@ -252,7 +354,6 @@ fn test_repack_direct_and_template_modes_with_added_and_removed_files() {
     assert!(tmpl_stderr.contains("Skipping template entry missing from disk"));
     assert!(tmpl_stdout.contains("Appended 1 new file(s)"));
 
-    // Unpack template-repacked archive and verify updated + newly added payloads
     let verify_dir = tmp.path().join("verified");
     assert!(
         rgssd_cmd()
@@ -281,7 +382,6 @@ fn test_rejects_case_collision_and_supports_double_dash() {
     let src_dir = tmp.path().join("src");
     fs::create_dir_all(&src_dir).unwrap();
 
-    // Test `--` end-of-options with an archive filename starting with `-`
     fs::write(src_dir.join("Item.txt"), b"hello").unwrap();
     let dash_archive = tmp.path().join("-dash-archive.rgss3a");
     assert!(
@@ -303,7 +403,6 @@ fn test_rejects_case_collision_and_supports_double_dash() {
             .success()
     );
 
-    // Case-insensitive filename collision test (relevant on case-sensitive Linux filesystems)
     fs::write(src_dir.join("item.txt"), b"duplicate").unwrap();
     if fs::read_dir(&src_dir).unwrap().count() == 2 {
         let out = rgssd_cmd()
@@ -324,7 +423,6 @@ fn test_rejects_path_traversal_archive() {
     let tmp = TempDir::new("traversal");
     let malicious_archive = tmp.path().join("Evil.rgss3a");
 
-    // Build a raw RGSS3 archive containing a `../escape.txt` entry
     let seed: u32 = 0x0397_5A21;
     let xor = seed.wrapping_mul(9).wrapping_add(3);
     let evil_name = b"..\\escape.txt";
@@ -337,7 +435,6 @@ fn test_rejects_path_traversal_archive() {
     bytes.extend_from_slice(b"RGSSAD\0\x03");
     bytes.extend_from_slice(&seed.to_le_bytes());
 
-    // Entry header
     bytes.extend_from_slice(&(data_offset ^ xor).to_le_bytes());
     bytes.extend_from_slice(&((payload.len() as u32) ^ xor).to_le_bytes());
     bytes.extend_from_slice(&(entry_key ^ xor).to_le_bytes());
@@ -346,13 +443,11 @@ fn test_rejects_path_traversal_archive() {
         bytes.push(b ^ xor.to_le_bytes()[i & 3]);
     }
 
-    // 16-byte terminator
     bytes.extend_from_slice(&xor.to_le_bytes());
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(&0u32.to_le_bytes());
 
-    // Dummy payload bytes
     bytes.extend_from_slice(payload);
 
     fs::write(&malicious_archive, &bytes).unwrap();
