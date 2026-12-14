@@ -8,7 +8,6 @@ license = "MIT"
 
 [dependencies]
 bstr = "1.11"
-byteorder = "1.5"
 regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
 walkdir = "3.1"
 

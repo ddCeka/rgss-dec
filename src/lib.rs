@@ -2,7 +2,6 @@ use std::env;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 
 use bstr::{BStr, BString, ByteSlice};
-use byteorder::{LE, ReadBytesExt as _, WriteBytesExt as _};
 
 const E_INVALID_HEADER: &str = "Invalid header";
 const E_UNSUPPORTED_VERSION: &str = "Unsupported version";
@@ -81,10 +80,14 @@ impl TermColors {
     }
 }
 
-/// Blocks leading slashes, Windows drive letters, and `..` path traversal segments.
+/// Blocks empty paths, ASCII control characters, leading slashes, Windows drive letters,
+/// and `..` path traversal segments.
 #[must_use]
 pub fn is_safe_rel_path(rel_path: &[u8]) -> bool {
-    if rel_path.is_empty() || rel_path.iter().any(|&b| b < 32) {
+    if rel_path.is_empty() {
+        return false;
+    }
+    if rel_path.iter().any(|&b| b < 32) {
         return false;
     }
     if rel_path[0] == b'/' || rel_path[0] == b'\\' {
@@ -120,6 +123,18 @@ pub fn is_ignored_pack_file(name: &str) -> bool {
         return true;
     }
     false
+}
+
+#[inline]
+fn read_u32_le(r: &mut impl Read) -> io::Result<u32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+#[inline]
+fn write_u32_le(w: &mut impl Write, val: u32) -> io::Result<()> {
+    w.write_all(&val.to_le_bytes())
 }
 
 const fn advance_magic(magic: &mut u32) -> u32 {
@@ -269,7 +284,7 @@ impl RGSSArchive {
     fn read_entries_rgssad(&mut self, mut r: impl Read + Seek, file_size: u64) -> io::Result<()> {
         let mut magic = RGSS_V1_INITIAL_KEY;
         while r.stream_position()? < file_size {
-            let first = r.read_u32::<LE>()?;
+            let first = read_u32_le(&mut r)?;
             let name_len = first ^ advance_magic(&mut magic);
             if name_len == 0 || name_len > MAX_ENTRY_NAME_LEN {
                 return Err(io::Error::new(
@@ -284,7 +299,7 @@ impl RGSSArchive {
                 *b ^= (advance_magic(&mut magic) & 0xFF) as u8;
             }
 
-            let size = r.read_u32::<LE>()? ^ advance_magic(&mut magic);
+            let size = read_u32_le(&mut r)? ^ advance_magic(&mut magic);
             let offset = r.stream_position()?;
             if offset.saturating_add(u64::from(size)) > file_size {
                 return Err(io::Error::new(
@@ -309,17 +324,17 @@ impl RGSSArchive {
     }
 
     fn read_entries_rgss3a(&mut self, mut r: impl Read, file_size: u64) -> io::Result<()> {
-        let magic = r.read_u32::<LE>()?;
+        let magic = read_u32_le(&mut r)?;
         self.magic = magic;
         let xor = magic.wrapping_mul(9).wrapping_add(3);
         loop {
-            let offset = r.read_u32::<LE>()? ^ xor;
+            let offset = read_u32_le(&mut r)? ^ xor;
             if offset == 0 {
                 break;
             }
-            let size = r.read_u32::<LE>()? ^ xor;
-            let entry_magic = r.read_u32::<LE>()? ^ xor;
-            let name_len = r.read_u32::<LE>()? ^ xor;
+            let size = read_u32_le(&mut r)? ^ xor;
+            let entry_magic = read_u32_le(&mut r)? ^ xor;
+            let name_len = read_u32_le(&mut r)? ^ xor;
 
             if name_len == 0 || name_len > MAX_ENTRY_NAME_LEN {
                 return Err(io::Error::new(
@@ -352,7 +367,8 @@ impl RGSSArchive {
     }
 
     pub fn write_header(&self, mut w: impl Write) -> io::Result<()> {
-        let header_ver = match self.version {
+        // RPG Maker XP (.rgssad) and VX (.rgss2a) both use header version byte 1
+        let header_version = match self.version {
             1 | 2 => 1,
             3 => 3,
             _ => {
@@ -362,7 +378,7 @@ impl RGSSArchive {
                 ));
             }
         };
-        w.write_all(&[b'R', b'G', b'S', b'S', b'A', b'D', b'\0', header_ver])?;
+        w.write_all(&[b'R', b'G', b'S', b'S', b'A', b'D', b'\0', header_version])?;
         Ok(())
     }
 
@@ -384,14 +400,14 @@ impl RGSSArchive {
             let name_len: u32 = entry.name.len().try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "Entry name exceeds 4GB")
             })?;
-            w.write_u32::<LE>(name_len ^ advance_magic(&mut magic))?;
+            write_u32_le(&mut w, name_len ^ advance_magic(&mut magic))?;
 
             let mut name = entry.name.clone();
             for b in &mut *name {
                 *b ^= (advance_magic(&mut magic) & 0xFF) as u8;
             }
             w.write_all(&name)?;
-            w.write_u32::<LE>(entry.size ^ advance_magic(&mut magic))?;
+            write_u32_le(&mut w, entry.size ^ advance_magic(&mut magic))?;
 
             offset = offset
                 .checked_add(name_len)
@@ -445,17 +461,17 @@ impl RGSSArchive {
         } else {
             self.magic
         };
-        w.write_u32::<LE>(magic)?;
+        write_u32_le(&mut w, magic)?;
 
         let xor = magic.wrapping_mul(9).wrapping_add(3);
         for entry in &self.entries {
             let name_len: u32 = entry.name.len().try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "Entry name exceeds 4GB")
             })?;
-            w.write_u32::<LE>(entry.offset ^ xor)?;
-            w.write_u32::<LE>(entry.size ^ xor)?;
-            w.write_u32::<LE>(entry.magic ^ xor)?;
-            w.write_u32::<LE>(name_len ^ xor)?;
+            write_u32_le(&mut w, entry.offset ^ xor)?;
+            write_u32_le(&mut w, entry.size ^ xor)?;
+            write_u32_le(&mut w, entry.magic ^ xor)?;
+            write_u32_le(&mut w, name_len ^ xor)?;
             let mut name = entry.name.clone();
             for (i, b) in name.iter_mut().enumerate() {
                 *b ^= xor.to_le_bytes()[i % 4];
@@ -463,10 +479,10 @@ impl RGSSArchive {
             w.write_all(&name)?;
         }
 
-        w.write_u32::<LE>(xor)?;
-        w.write_u32::<LE>(0)?;
-        w.write_u32::<LE>(0)?;
-        w.write_u32::<LE>(0)?;
+        write_u32_le(&mut w, xor)?;
+        write_u32_le(&mut w, 0)?;
+        write_u32_le(&mut w, 0)?;
+        write_u32_le(&mut w, 0)?;
         Ok(())
     }
 }
@@ -483,6 +499,8 @@ mod tests {
         assert!(is_safe_rel_path(b"Data/..hidden/file.txt"));
 
         assert!(!is_safe_rel_path(b""));
+        assert!(!is_safe_rel_path(b"Data/bad\nname.txt"));
+        assert!(!is_safe_rel_path(b"Data/bad\0name.txt"));
         assert!(!is_safe_rel_path(b"/etc/passwd"));
         assert!(!is_safe_rel_path(b"\\Windows\\System32"));
         assert!(!is_safe_rel_path(b"C:\\evil.exe"));
@@ -503,6 +521,17 @@ mod tests {
 
         assert!(!is_ignored_pack_file("Game.exe"));
         assert!(!is_ignored_pack_file("Actors.rvdata2"));
+    }
+
+    #[test]
+    fn test_rgss_v2_writes_v1_header() {
+        let archive = RGSSArchive {
+            version: 2,
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        archive.write_header(&mut buf).unwrap();
+        assert_eq!(&buf, b"RGSSAD\0\x01");
     }
 
     #[test]

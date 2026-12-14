@@ -1,6 +1,7 @@
+use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -11,14 +12,49 @@ use walkdir::WalkDir;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn count_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn format_human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < 3 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{val:.2} {}", UNITS[idx])
+    }
+}
+
+fn stderr_colors() -> (&'static str, &'static str) {
+    let no_color = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let dumb_term = env::var("TERM").is_ok_and(|t| t == "dumb");
+    if !no_color && !dumb_term && io::stderr().is_terminal() {
+        ("\x1B[91m", "\x1B[0m")
+    } else {
+        ("", "")
+    }
+}
+
 fn print_usage(colors: &TermColors) {
     println!(
-        "{}Cli tool to manipulate rgssad/rgss2a/rgss3a archives{}\n",
+        "{}CLI tool to manipulate rgssad/rgss2a/rgss3a archives{}\n",
         colors.bold, colors.reset
     );
+    println!("{}Usage:{}", colors.bold, colors.reset);
     println!(
-        "    {}rgssd{} {}<command|archive>{}\n",
-        colors.file, colors.reset, colors.accent, colors.reset
+        "    {}rgssd{} {}<command|archive>{} {}[options]{}\n",
+        colors.file, colors.reset, colors.accent, colors.reset, colors.muted, colors.reset
     );
     println!("{}Commands:{}", colors.bold, colors.reset);
     println!("    {}help{}", colors.ok, colors.reset);
@@ -28,7 +64,7 @@ fn print_usage(colors: &TermColors) {
         colors.ok, colors.reset, colors.accent, colors.reset
     );
     println!(
-        "    {}unpack{}    {}<archive> [<folder>] [<filter>] [-o|--output <dir>] [-p|--project] [-s|--suppress]{}",
+        "    {}unpack{}    {}<archive> [<folder>] [-o|--output <dir>] [-f|--filter <regex>] [-p|--project] [-s|--suppress]{}",
         colors.ok, colors.reset, colors.accent, colors.reset
     );
     println!(
@@ -44,7 +80,7 @@ fn print_usage(colors: &TermColors) {
         colors.bold, colors.reset
     );
     println!(
-        "    {}rgssd{} {}<archive> [-o <dir>] [-p] [-s] [-i|--info]{}",
+        "    {}rgssd{} {}<archive> [-o <dir>] [-f <regex>] [-p] [-s] [-i|--info]{}",
         colors.file, colors.reset, colors.accent, colors.reset
     );
 }
@@ -57,22 +93,39 @@ fn ensure_file(path: impl AsRef<Path>) -> io::Result<File> {
     File::create(path)
 }
 
-/// Ported from C `str_right`: keeps at most the rightmost `max_chars` characters.
-fn str_right(src: &str, max_chars: usize) -> &str {
+/// Keeps at most `max_chars` characters from the right, prepending `..` when truncated.
+fn str_right_ellipsis(src: &str, max_chars: usize) -> String {
     let char_count = src.chars().count();
     if char_count <= max_chars {
-        src
-    } else {
-        let skip = char_count - max_chars;
-        let start_byte = src.char_indices().nth(skip).map_or(0, |(idx, _)| idx);
-        &src[start_byte..]
+        return src.to_string();
     }
+    if max_chars <= 2 {
+        return String::new();
+    }
+    let skip = char_count - (max_chars - 2);
+    let start_byte = src.char_indices().nth(skip).map_or(0, |(idx, _)| idx);
+    format!("..{}", &src[start_byte..])
 }
 
-/// Ported from C `dump_info`: renders the formatted 5-column archive entry table.
+/// Renders the formatted 5-column archive entry table with a summary footer.
 fn dump_info(archive: &RGSSArchive, colors: &TermColors) {
+    let num_w = count_digits(archive.entries.len().saturating_sub(1)).max(3);
+    let name_w = 42;
+    let size_w = 10;
+
+    let print_divider = || {
+        println!(
+            "{}{}|--------|{}|{}|--------{}",
+            colors.muted,
+            "-".repeat(num_w),
+            "-".repeat(name_w),
+            "-".repeat(size_w),
+            colors.reset
+        );
+    };
+
     println!(
-        "{}{:<6}{}|{}{:<8}{}|{}{:<42}{}|{}{:<10}{}|{}{:<8}{}",
+        "{}{:<num_w$}{}|{}{:<8}{}|{}{:<name_w$}{}|{}{:>size_w$}{}|{}{:<8}{}",
         colors.bold,
         "Num",
         colors.muted,
@@ -83,24 +136,23 @@ fn dump_info(archive: &RGSSArchive, colors: &TermColors) {
         "Name",
         colors.muted,
         colors.bold,
-        "Size Bytes",
+        "Size",
         colors.muted,
         colors.bold,
         "Key",
         colors.reset
     );
-    println!(
-        "{}------|--------|------------------------------------------|----------|--------{}",
-        colors.muted, colors.reset
-    );
+    print_divider();
 
+    let mut total_bytes = 0u64;
     for (i, entry) in archive.entries.iter().enumerate() {
+        total_bytes += u64::from(entry.size);
         let display = entry.name.to_str_lossy();
-        let clip_name = str_right(&display, 42);
-        let name_highlight = colors.format_highlighted_name(clip_name, 42);
+        let clip_name = str_right_ellipsis(&display, name_w);
+        let name_highlight = colors.format_highlighted_name(&clip_name, name_w);
 
         println!(
-            "{}{:>6}{}|{}{:08X}{}|{}{}|{}{:<10}{}|{}{:08X}{}",
+            "{}{:>num_w$}{}|{}{:08X}{}|{}{}|{}{:>size_w$}{}|{}{:08X}{}",
             colors.muted,
             i,
             colors.muted,
@@ -118,16 +170,28 @@ fn dump_info(archive: &RGSSArchive, colors: &TermColors) {
         );
     }
 
+    print_divider();
+
+    let human_size = format_human_size(total_bytes);
     println!(
-        "{}------|--------|------------------------------------------|----------|--------{}",
-        colors.muted, colors.reset
+        "{}Total:{} {}{}{} files {}|{} {}{}{} {}({total_bytes} bytes) | RGSS v{}{}",
+        colors.bold,
+        colors.reset,
+        colors.ok,
+        archive.entries.len(),
+        colors.reset,
+        colors.muted,
+        colors.reset,
+        colors.warn,
+        human_size,
+        colors.reset,
+        colors.muted,
+        archive.version,
+        colors.reset
     );
 }
 
-/// Ported from C `build_output_dir`:
-/// - Absolute paths are used as-is.
-/// - `None`, `""`, or `"."` resolves to the archive's parent directory (or `"."` if none).
-/// - Relative paths are joined to the archive's parent directory.
+/// Resolves the output directory relative to the archive unless an absolute path is supplied.
 fn build_output_dir(archive_path: &Path, output_arg: Option<&str>) -> PathBuf {
     if let Some(out) = output_arg {
         let out_path = Path::new(out);
@@ -151,16 +215,21 @@ fn build_output_dir(archive_path: &Path, output_arg: Option<&str>) -> PathBuf {
     }
 }
 
-fn create_project_file(archive_path: &Path, out_dir: &Path, colors: &TermColors) -> io::Result<()> {
+fn create_project_file(
+    archive_path: &Path,
+    archive_version: u8,
+    out_dir: &Path,
+    colors: &TermColors,
+) -> io::Result<()> {
     let ext = archive_path
         .extension()
         .and_then(OsStr::to_str)
         .map(str::to_ascii_lowercase);
 
-    let (proj_name, proj_content) = match ext.as_deref() {
-        Some("rgssad") => ("Game.rxproj", "RPGXP 1.02"),
-        Some("rgss2a") => ("Game.rvproj", "RPGVX 1.02"),
-        Some("rgss3a") => ("Game.rvproj2", "RPGVXAce 1.00"),
+    let (proj_name, proj_content) = match (archive_version, ext.as_deref()) {
+        (2, _) | (1, Some("rgss2a")) => ("Game.rvproj", "RPGVX 1.02"),
+        (1, _) => ("Game.rxproj", "RPGXP 1.02"),
+        (3, _) => ("Game.rvproj2", "RPGVXAce 1.00"),
         _ => {
             eprintln!(
                 "{}Couldn't determine RPG Maker version for project file{}",
@@ -170,6 +239,7 @@ fn create_project_file(archive_path: &Path, out_dir: &Path, colors: &TermColors)
         }
     };
 
+    fs::create_dir_all(out_dir)?;
     fs::write(out_dir.join(proj_name), proj_content)
 }
 
@@ -192,6 +262,7 @@ fn archive_entry_to_disk_path(base_dir: &Path, entry_name: &[u8]) -> io::Result<
 struct ParsedFlags<'a> {
     positional: Vec<&'a str>,
     output_dir: Option<&'a str>,
+    filter: Option<&'a str>,
     make_project: bool,
     suppress: bool,
     info_dump: bool,
@@ -200,29 +271,50 @@ struct ParsedFlags<'a> {
 fn parse_flags<'a>(raw_args: &'a [String], start_idx: usize) -> io::Result<ParsedFlags<'a>> {
     let mut parsed = ParsedFlags::default();
     let mut i = start_idx;
+    let mut end_of_opts = false;
 
     while i < raw_args.len() {
-        match raw_args[i].as_str() {
-            "-s" | "--suppress" => parsed.suppress = true,
-            "-p" | "--project" => parsed.make_project = true,
-            "-i" | "--info" => parsed.info_dump = true,
-            "-o" | "--output" => {
-                i += 1;
-                let dir = raw_args.get(i).ok_or_else(|| {
-                    io::Error::new(
+        let arg = raw_args[i].as_str();
+        if !end_of_opts && arg == "--" {
+            end_of_opts = true;
+            i += 1;
+            continue;
+        }
+
+        if !end_of_opts && arg.starts_with('-') {
+            match arg {
+                "-s" | "--suppress" => parsed.suppress = true,
+                "-p" | "--project" | "--proj" => parsed.make_project = true,
+                "-i" | "--info" => parsed.info_dump = true,
+                "-o" | "--output" => {
+                    i += 1;
+                    let dir = raw_args.get(i).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Missing directory after -o/--output",
+                        )
+                    })?;
+                    parsed.output_dir = Some(dir.as_str());
+                }
+                "-f" | "--filter" => {
+                    i += 1;
+                    let pat = raw_args.get(i).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Missing regex pattern after -f/--filter",
+                        )
+                    })?;
+                    parsed.filter = Some(pat.as_str());
+                }
+                flag => {
+                    return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "Missing directory after -o/--output",
-                    )
-                })?;
-                parsed.output_dir = Some(dir.as_str());
+                        format!("Unknown option: {flag}"),
+                    ));
+                }
             }
-            flag if flag.starts_with('-') => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("Unknown option: {flag}"),
-                ));
-            }
-            val => parsed.positional.push(val),
+        } else {
+            parsed.positional.push(arg);
         }
         i += 1;
     }
@@ -250,40 +342,39 @@ fn perform_unpack(
         .collect();
 
     let file_count = matching.len();
-    let digits = if file_count > 0 {
-        file_count.to_string().len()
-    } else {
-        1
-    };
+    let digits = count_digits(file_count);
 
-    println!(
-        "{}----------------------------------------{}",
-        colors.muted, colors.reset
-    );
-    println!(
-        "{}Extract{} {}{}{} files {}(RGSS v{}){}",
-        colors.bold,
-        colors.reset,
-        colors.ok,
-        file_count,
-        colors.reset,
-        colors.muted,
-        archive.version,
-        colors.reset
-    );
-    println!(
-        "{}Output{}  {}{}{}",
-        colors.bold,
-        colors.reset,
-        colors.dir,
-        out_dir.display(),
-        colors.reset
-    );
-    println!(
-        "{}----------------------------------------{}",
-        colors.muted, colors.reset
-    );
+    if !suppress {
+        println!(
+            "{}----------------------------------------{}",
+            colors.muted, colors.reset
+        );
+        println!(
+            "{}Extract{} {}{}{} files {}(RGSS v{}){}",
+            colors.bold,
+            colors.reset,
+            colors.ok,
+            file_count,
+            colors.reset,
+            colors.muted,
+            archive.version,
+            colors.reset
+        );
+        println!(
+            "{}Output{}  {}{}{}",
+            colors.bold,
+            colors.reset,
+            colors.dir,
+            out_dir.display(),
+            colors.reset
+        );
+        println!(
+            "{}----------------------------------------{}",
+            colors.muted, colors.reset
+        );
+    }
 
+    let mut total_bytes = 0u64;
     let mut buf = vec![0; 16 * 1024];
     for (i, entry) in matching.iter().enumerate() {
         let target_path = archive_entry_to_disk_path(out_dir, &entry.name)?;
@@ -314,10 +405,25 @@ fn perform_unpack(
 
         let mut out = BufWriter::new(ensure_file(&target_path)?);
         entry.read(&mut buf, &mut file, &mut out)?;
+        total_bytes += u64::from(entry.size);
     }
 
     if make_project {
-        create_project_file(archive_path, out_dir, colors)?;
+        create_project_file(archive_path, archive.version, out_dir, colors)?;
+    }
+
+    if !suppress {
+        println!(
+            "{}Done:{} {}{}{} files extracted {}({}){}",
+            colors.bold,
+            colors.reset,
+            colors.ok,
+            file_count,
+            colors.reset,
+            colors.muted,
+            format_human_size(total_bytes),
+            colors.reset
+        );
     }
 
     Ok(())
@@ -390,6 +496,25 @@ fn perform_pack_from_dir(
         ));
     }
 
+    archive.entries.sort_by(|a, b| {
+        a.name
+            .to_ascii_uppercase()
+            .cmp(&b.name.to_ascii_uppercase())
+    });
+
+    for pair in archive.entries.windows(2) {
+        if pair[0].name.eq_ignore_ascii_case(&pair[1].name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Case-insensitive filename collision: {} vs {}",
+                    pair[0].name.as_bstr(),
+                    pair[1].name.as_bstr()
+                ),
+            ));
+        }
+    }
+
     write_packed_archive(&mut archive, dir_path, archive_path, suppress, colors)
 }
 
@@ -408,7 +533,16 @@ fn perform_repack_with_template(
     for entry in &mut archive.entries {
         let rel = entry.name.to_str_lossy().replace('\\', "/");
         let disk_path = dir_path.join(&rel);
-        entry.size = fs::metadata(&disk_path)?.len().try_into().map_err(|_| {
+        let meta = fs::metadata(&disk_path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "Missing or unreadable template file {}: {e}",
+                    disk_path.display()
+                ),
+            )
+        })?;
+        entry.size = meta.len().try_into().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("File {} exceeds 4GB RGSS limit", disk_path.display()),
@@ -427,44 +561,43 @@ fn write_packed_archive(
     colors: &TermColors,
 ) -> io::Result<()> {
     let count = archive.entries.len();
-    let digits = if count > 0 {
-        count.to_string().len()
-    } else {
-        1
-    };
+    let digits = count_digits(count);
 
-    println!(
-        "{}----------------------------------------{}",
-        colors.muted, colors.reset
-    );
-    println!(
-        "{}Packing{}  {}{}{} files {}(RGSS v{}){}",
-        colors.bold,
-        colors.reset,
-        colors.ok,
-        count,
-        colors.reset,
-        colors.muted,
-        archive.version,
-        colors.reset
-    );
-    println!(
-        "{}Archive{}  {}{}{}",
-        colors.bold,
-        colors.reset,
-        colors.dir,
-        archive_path.display(),
-        colors.reset
-    );
-    println!(
-        "{}----------------------------------------{}",
-        colors.muted, colors.reset
-    );
+    if !suppress {
+        println!(
+            "{}----------------------------------------{}",
+            colors.muted, colors.reset
+        );
+        println!(
+            "{}Packing{}  {}{}{} files {}(RGSS v{}){}",
+            colors.bold,
+            colors.reset,
+            colors.ok,
+            count,
+            colors.reset,
+            colors.muted,
+            archive.version,
+            colors.reset
+        );
+        println!(
+            "{}Archive{}  {}{}{}",
+            colors.bold,
+            colors.reset,
+            colors.dir,
+            archive_path.display(),
+            colors.reset
+        );
+        println!(
+            "{}----------------------------------------{}",
+            colors.muted, colors.reset
+        );
+    }
 
     let mut file = BufWriter::new(File::create(archive_path)?);
     archive.write_header(&mut file)?;
     archive.write_entries(&mut file)?;
 
+    let mut total_bytes = 0u64;
     let mut buf = vec![0; 16 * 1024];
     for (i, entry) in archive.entries.iter().enumerate() {
         if !suppress {
@@ -481,15 +614,46 @@ fn write_packed_archive(
         let rel = entry.name.to_str_lossy().replace('\\', "/");
         let mut src = BufReader::new(File::open(dir_path.join(rel))?);
         entry.write(&mut buf, &mut file, &mut src)?;
+        total_bytes += u64::from(entry.size);
+    }
+
+    if !suppress {
+        println!(
+            "{}Done:{} {}{}{} files packed {}({}){}",
+            colors.bold,
+            colors.reset,
+            colors.ok,
+            count,
+            colors.reset,
+            colors.muted,
+            format_human_size(total_bytes),
+            colors.reset
+        );
     }
 
     Ok(())
 }
 
+fn compile_filter(pattern: Option<&str>) -> io::Result<Option<Regex>> {
+    pattern.map(Regex::new).transpose().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid regex filter: {e}"),
+        )
+    })
+}
+
 fn run(colors: &TermColors) -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        None | Some("help" | "-h" | "--help") => {
+        None => {
+            print_usage(colors);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "No command or archive specified (run `rgssd help` for usage)",
+            ));
+        }
+        Some("help" | "-h" | "--help") => {
             print_usage(colors);
         }
         Some("version" | "-v" | "--version") => {
@@ -517,10 +681,10 @@ fn run(colors: &TermColors) -> io::Result<()> {
         }
         Some("unpack") => {
             let flags = parse_flags(&args, 2)?;
-            if flags.positional.is_empty() || flags.positional.len() > 3 {
+            if flags.positional.is_empty() || flags.positional.len() > 2 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "Usage: rgssd unpack <archive> [<folder>] [<filter>] [-o|--output <dir>] [-p|--project] [-s|--suppress]",
+                    "Usage: rgssd unpack <archive> [<folder>] [-o|--output <dir>] [-f|--filter <regex>] [-p|--project] [-s|--suppress]",
                 ));
             }
 
@@ -529,18 +693,7 @@ fn run(colors: &TermColors) -> io::Result<()> {
                 .output_dir
                 .or_else(|| flags.positional.get(1).copied());
             let out_dir = build_output_dir(archive_path, chosen_out);
-
-            let filter = flags
-                .positional
-                .get(2)
-                .map(|s| Regex::new(s))
-                .transpose()
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("Invalid regex filter: {e}"),
-                    )
-                })?;
+            let filter = compile_filter(flags.filter)?;
 
             if flags.info_dump {
                 let mut archive = RGSSArchive::default();
@@ -567,10 +720,14 @@ fn run(colors: &TermColors) -> io::Result<()> {
                     "Usage: rgssd pack <folder> <archive> [<version>] [-s|--suppress]",
                 ));
             }
-            if flags.make_project || flags.info_dump || flags.output_dir.is_some() {
+            if flags.make_project
+                || flags.info_dump
+                || flags.output_dir.is_some()
+                || flags.filter.is_some()
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "pack cannot be combined with -i, -p, or -o",
+                    "pack cannot be combined with -i, -p, -o, or -f",
                 ));
             }
 
@@ -595,10 +752,14 @@ fn run(colors: &TermColors) -> io::Result<()> {
                     "Usage: rgssd repack <folder> <archive> [<template>] [-s|--suppress]",
                 ));
             }
-            if flags.make_project || flags.info_dump || flags.output_dir.is_some() {
+            if flags.make_project
+                || flags.info_dump
+                || flags.output_dir.is_some()
+                || flags.filter.is_some()
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "repack cannot be combined with -i, -p, or -o",
+                    "repack cannot be combined with -i, -p, -o, or -f",
                 ));
             }
 
@@ -617,28 +778,32 @@ fn run(colors: &TermColors) -> io::Result<()> {
                 perform_pack_from_dir(dir_path, archive_path, None, flags.suppress, colors)?;
             }
         }
-        // C-compatible direct invocation: `rgssd <archive> [-o <dir>] [-p] [-s] [-i|--info]`
+        // C-compatible direct invocation: `rgssd <archive> [-o <dir>] [-f <regex>] [-p] [-s] [-i|--info]`
         Some(_) => {
             let flags = parse_flags(&args, 1)?;
             if flags.positional.len() != 1 {
                 print_usage(colors);
-                return Ok(());
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Expected a single <archive> argument or valid subcommand",
+                ));
             }
 
             let archive_path = Path::new(flags.positional[0]);
-            let mut archive = RGSSArchive::default();
-            let mut file = BufReader::new(File::open(archive_path)?);
-            archive.read_header(&mut file)?;
-            archive.read_entries(&mut file)?;
+            let filter = compile_filter(flags.filter)?;
 
             if flags.info_dump {
+                let mut archive = RGSSArchive::default();
+                let mut file = BufReader::new(File::open(archive_path)?);
+                archive.read_header(&mut file)?;
+                archive.read_entries(&mut file)?;
                 dump_info(&archive, colors);
             } else {
                 let out_dir = build_output_dir(archive_path, flags.output_dir);
                 perform_unpack(
                     archive_path,
                     &out_dir,
-                    None,
+                    filter.as_ref(),
                     flags.make_project,
                     flags.suppress,
                     colors,
@@ -653,7 +818,8 @@ fn run(colors: &TermColors) -> io::Result<()> {
 fn main() {
     let colors = TermColors::detect();
     if let Err(err) = run(&colors) {
-        eprintln!("{}Error: {}{}", colors.err, err, colors.reset);
+        let (err_col, reset_col) = stderr_colors();
+        eprintln!("{err_col}Error: {err}{reset_col}");
         process::exit(1);
     }
 }
