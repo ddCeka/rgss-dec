@@ -38,8 +38,8 @@ impl Drop for TempDir {
 
 fn rgssd_cmd() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgssd"));
-    // Force plain ASCII output so ANSI color codes don't interfere with assertions
-    cmd.env("NO_COLOR", "1");
+    // Force plain ASCII output and deterministic 80-col width for assertions
+    cmd.env("NO_COLOR", "1").env("COLUMNS", "80");
     cmd
 }
 
@@ -105,15 +105,24 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
         String::from_utf8_lossy(&list_out.stderr)
     );
     let list_stdout = String::from_utf8_lossy(&list_out.stdout);
-    assert!(
-        list_stdout
-            .contains("Num|Offset  |Name                                      |      Size|Key")
-    );
+    assert!(list_stdout.contains("Num|Offset  |Name"));
+    assert!(list_stdout.contains("|      Size|Key"));
     assert!(list_stdout.contains("Data\\Actors.rvdata2"));
     assert!(list_stdout.contains("Graphics\\Titles\\Title.png"));
     assert!(list_stdout.contains("Total: 2 files |"));
 
-    // 3. Direct drag-and-drop invocation (`rgssd <archive> -p`) extracts into archive's directory
+    // 3. Verify compact mode on narrow terminals (< 58 cols)
+    let compact_out = rgssd_cmd()
+        .env("COLUMNS", "45")
+        .args(["list"])
+        .arg(&archive_path)
+        .output()
+        .unwrap();
+    let compact_stdout = String::from_utf8_lossy(&compact_out.stdout);
+    assert!(compact_stdout.contains("Num|Name"));
+    assert!(!compact_stdout.contains("|Offset"));
+
+    // 4. Direct drag-and-drop invocation (`rgssd <archive> -p`) extracts into archive's directory
     let dnd_out = rgssd_cmd().arg(&archive_path).arg("-p").output().unwrap();
     assert!(
         dnd_out.status.success(),
@@ -138,7 +147,7 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
         "RPGVXAce 1.00"
     );
 
-    // 4. Running drag-and-drop again reports Overwrite
+    // 5. Running drag-and-drop again reports Overwrite
     let overwrite_out = rgssd_cmd().arg(&archive_path).output().unwrap();
     assert!(overwrite_out.status.success());
     let overwrite_stdout = String::from_utf8_lossy(&overwrite_out.stdout);
@@ -153,9 +162,9 @@ fn test_unpack_subcommand_relative_and_regex_filter() {
     fs::create_dir_all(&work_dir).unwrap();
     create_sample_project(&src_dir);
 
-    let archive_path = work_dir.join("Game.rgssad");
+    let archive_path = work_dir.join("Game.rgss2a");
 
-    // Pack RGSS1 archive silently with `-s`
+    // Pack RGSS2 archive silently with `-s` and verify header byte is 1
     let pack_out = rgssd_cmd()
         .args(["pack", "-s"])
         .arg(&src_dir)
@@ -163,8 +172,9 @@ fn test_unpack_subcommand_relative_and_regex_filter() {
         .output()
         .unwrap();
     assert!(pack_out.status.success());
-    // Quiet mode suppresses both banner and per-file lines
     assert!(pack_out.stdout.is_empty());
+    let raw_bytes = fs::read(&archive_path).unwrap();
+    assert_eq!(&raw_bytes[..8], b"RGSSAD\0\x01");
 
     // Unpack with relative output folder (`extracted` -> resolved relative to `work_dir`)
     // and regex filter matching only `.png` via `-f`
@@ -184,13 +194,13 @@ fn test_unpack_subcommand_relative_and_regex_filter() {
     assert!(out_dir.join("Graphics/Titles/Title.png").exists());
     assert!(!out_dir.join("Data/Actors.rvdata2").exists());
     assert_eq!(
-        fs::read_to_string(out_dir.join("Game.rxproj")).unwrap(),
-        "RPGXP 1.02"
+        fs::read_to_string(out_dir.join("Game.rvproj")).unwrap(),
+        "RPGVX 1.02"
     );
 }
 
 #[test]
-fn test_repack_direct_and_template_modes() {
+fn test_repack_direct_and_template_modes_with_added_and_removed_files() {
     let tmp = TempDir::new("repack_modes");
     let src_dir = tmp.path().join("src");
     create_sample_project(&src_dir);
@@ -210,12 +220,14 @@ fn test_repack_direct_and_template_modes() {
             .success()
     );
 
-    // Modify source file before repacking
+    // Modify one file, delete another, and add a brand-new translation patch file
     fs::write(
         src_dir.join("Data/Actors.rvdata2"),
         b"MODIFIED_ACTOR_DATA_LONGER_PAYLOAD",
     )
     .unwrap();
+    fs::remove_file(src_dir.join("Graphics/Titles/Title.png")).unwrap();
+    fs::write(src_dir.join("Data/Patch.rvdata2"), b"NEW_PATCH_FILE").unwrap();
 
     // 1. Direct repack mode (2 positional args: alias of pack)
     let direct_status = rgssd_cmd()
@@ -226,17 +238,21 @@ fn test_repack_direct_and_template_modes() {
         .unwrap();
     assert!(direct_status.success());
 
-    // 2. Template repack mode (3 positional args: preserves original archive entry order & keys)
-    let tmpl_status = rgssd_cmd()
-        .args(["repack", "-s"])
+    // 2. Template repack mode (3 positional args: preserves original keys, warns on missing, appends new)
+    let tmpl_out = rgssd_cmd()
+        .args(["repack"])
         .arg(&src_dir)
         .arg(&template_repacked)
         .arg(&template_archive)
-        .status()
+        .output()
         .unwrap();
-    assert!(tmpl_status.success());
+    assert!(tmpl_out.status.success());
+    let tmpl_stderr = String::from_utf8_lossy(&tmpl_out.stderr);
+    let tmpl_stdout = String::from_utf8_lossy(&tmpl_out.stdout);
+    assert!(tmpl_stderr.contains("Skipping template entry missing from disk"));
+    assert!(tmpl_stdout.contains("Appended 1 new file(s)"));
 
-    // Unpack template-repacked archive and verify updated payload
+    // Unpack template-repacked archive and verify updated + newly added payloads
     let verify_dir = tmp.path().join("verified");
     assert!(
         rgssd_cmd()
@@ -252,6 +268,55 @@ fn test_repack_direct_and_template_modes() {
         fs::read(verify_dir.join("Data/Actors.rvdata2")).unwrap(),
         b"MODIFIED_ACTOR_DATA_LONGER_PAYLOAD"
     );
+    assert_eq!(
+        fs::read(verify_dir.join("Data/Patch.rvdata2")).unwrap(),
+        b"NEW_PATCH_FILE"
+    );
+    assert!(!verify_dir.join("Graphics/Titles/Title.png").exists());
+}
+
+#[test]
+fn test_rejects_case_collision_and_supports_double_dash() {
+    let tmp = TempDir::new("edge_cases");
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // Test `--` end-of-options with an archive filename starting with `-`
+    fs::write(src_dir.join("Item.txt"), b"hello").unwrap();
+    let dash_archive = tmp.path().join("-dash-archive.rgss3a");
+    assert!(
+        rgssd_cmd()
+            .args(["pack", "-s"])
+            .arg(&src_dir)
+            .args(["--"])
+            .arg(&dash_archive)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        rgssd_cmd()
+            .args(["list", "--"])
+            .arg(&dash_archive)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Case-insensitive filename collision test (relevant on case-sensitive Linux filesystems)
+    fs::write(src_dir.join("item.txt"), b"duplicate").unwrap();
+    if fs::read_dir(&src_dir).unwrap().count() == 2 {
+        let out = rgssd_cmd()
+            .args(["pack", "-s"])
+            .arg(&src_dir)
+            .arg(tmp.path().join("Collision.rgss3a"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Case-insensitive filename collision")
+        );
+    }
 }
 
 #[test]

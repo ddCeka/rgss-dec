@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -8,6 +9,7 @@ use std::process;
 use bstr::ByteSlice;
 use regex::bytes::Regex;
 use rgssd::{RGSSArchive, RGSSArchiveEntry, TermColors, is_ignored_pack_file, is_safe_rel_path};
+use terminal_size::{Width, terminal_size};
 use walkdir::WalkDir;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -19,6 +21,21 @@ fn count_digits(mut n: usize) -> usize {
         digits += 1;
     }
     digits
+}
+
+fn get_terminal_width() -> usize {
+    if let Some((Width(w), _)) = terminal_size()
+        && w > 0
+    {
+        return usize::from(w);
+    }
+    if let Ok(cols) = env::var("COLUMNS")
+        && let Ok(w) = cols.parse::<usize>()
+        && w > 0
+    {
+        return w;
+    }
+    80
 }
 
 fn format_human_size(bytes: u64) -> String {
@@ -107,41 +124,75 @@ fn str_right_ellipsis(src: &str, max_chars: usize) -> String {
     format!("..{}", &src[start_byte..])
 }
 
-/// Renders the formatted 5-column archive entry table with a summary footer.
+/// Renders a responsive archive entry table (adapting to terminal width + compact mode) with footer.
 fn dump_info(archive: &RGSSArchive, colors: &TermColors) {
+    let term_w = get_terminal_width();
     let num_w = count_digits(archive.entries.len().saturating_sub(1)).max(3);
-    let name_w = 42;
     let size_w = 10;
 
+    let compact = term_w < 58;
+    let fixed_w = if compact {
+        num_w + size_w + 2
+    } else {
+        num_w + 8 + size_w + 8 + 4
+    };
+    let name_w = term_w.saturating_sub(fixed_w).clamp(14, 64);
+
     let print_divider = || {
-        println!(
-            "{}{}|--------|{}|{}|--------{}",
-            colors.muted,
-            "-".repeat(num_w),
-            "-".repeat(name_w),
-            "-".repeat(size_w),
-            colors.reset
-        );
+        if compact {
+            println!(
+                "{}{}|{}|{}{}",
+                colors.muted,
+                "-".repeat(num_w),
+                "-".repeat(name_w),
+                "-".repeat(size_w),
+                colors.reset
+            );
+        } else {
+            println!(
+                "{}{}|--------|{}|{}|--------{}",
+                colors.muted,
+                "-".repeat(num_w),
+                "-".repeat(name_w),
+                "-".repeat(size_w),
+                colors.reset
+            );
+        }
     };
 
-    println!(
-        "{}{:<num_w$}{}|{}{:<8}{}|{}{:<name_w$}{}|{}{:>size_w$}{}|{}{:<8}{}",
-        colors.bold,
-        "Num",
-        colors.muted,
-        colors.bold,
-        "Offset",
-        colors.muted,
-        colors.bold,
-        "Name",
-        colors.muted,
-        colors.bold,
-        "Size",
-        colors.muted,
-        colors.bold,
-        "Key",
-        colors.reset
-    );
+    if compact {
+        println!(
+            "{}{:<num_w$}{}|{}{:<name_w$}{}|{}{:>size_w$}{}",
+            colors.bold,
+            "Num",
+            colors.muted,
+            colors.bold,
+            "Name",
+            colors.muted,
+            colors.bold,
+            "Size",
+            colors.reset
+        );
+    } else {
+        println!(
+            "{}{:<num_w$}{}|{}{:<8}{}|{}{:<name_w$}{}|{}{:>size_w$}{}|{}{:<8}{}",
+            colors.bold,
+            "Num",
+            colors.muted,
+            colors.bold,
+            "Offset",
+            colors.muted,
+            colors.bold,
+            "Name",
+            colors.muted,
+            colors.bold,
+            "Size",
+            colors.muted,
+            colors.bold,
+            "Key",
+            colors.reset
+        );
+    }
     print_divider();
 
     let mut total_bytes = 0u64;
@@ -151,23 +202,37 @@ fn dump_info(archive: &RGSSArchive, colors: &TermColors) {
         let clip_name = str_right_ellipsis(&display, name_w);
         let name_highlight = colors.format_highlighted_name(&clip_name, name_w);
 
-        println!(
-            "{}{:>num_w$}{}|{}{:08X}{}|{}{}|{}{:>size_w$}{}|{}{:08X}{}",
-            colors.muted,
-            i,
-            colors.muted,
-            colors.accent,
-            entry.offset,
-            colors.muted,
-            name_highlight,
-            colors.muted,
-            colors.warn,
-            entry.size,
-            colors.muted,
-            colors.ok,
-            entry.magic,
-            colors.reset
-        );
+        if compact {
+            println!(
+                "{}{:>num_w$}{}|{}{}|{}{:>size_w$}{}",
+                colors.muted,
+                i,
+                colors.muted,
+                name_highlight,
+                colors.muted,
+                colors.warn,
+                entry.size,
+                colors.reset
+            );
+        } else {
+            println!(
+                "{}{:>num_w$}{}|{}{:08X}{}|{}{}|{}{:>size_w$}{}|{}{:08X}{}",
+                colors.muted,
+                i,
+                colors.muted,
+                colors.accent,
+                entry.offset,
+                colors.muted,
+                name_highlight,
+                colors.muted,
+                colors.warn,
+                entry.size,
+                colors.muted,
+                colors.ok,
+                entry.magic,
+                colors.reset
+            );
+        }
     }
 
     print_divider();
@@ -322,6 +387,72 @@ fn parse_flags<'a>(raw_args: &'a [String], start_idx: usize) -> io::Result<Parse
     Ok(parsed)
 }
 
+fn scan_directory_entries(dir_path: &Path) -> io::Result<Vec<RGSSArchiveEntry>> {
+    let mut entries = Vec::new();
+    for entry in WalkDir::new(dir_path)
+        .follow_links(true)
+        .sort_by_key(|e| e.file_name().to_ascii_uppercase())
+    {
+        let entry = entry.map_err(io::Error::other)?;
+        let file_name = entry.file_name().to_string_lossy();
+        if is_ignored_pack_file(&file_name) {
+            continue;
+        }
+
+        if entry.file_type().is_file() {
+            let rel_path = entry.path().strip_prefix(dir_path).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Path prefix error: {e}"),
+                )
+            })?;
+            let rel_str = rel_path.to_str().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Non-UTF-8 file path cannot be packed: {}",
+                        rel_path.display()
+                    ),
+                )
+            })?;
+            let size: u32 = entry.metadata()?.len().try_into().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("File {} exceeds 4GB RGSS limit", rel_path.display()),
+                )
+            })?;
+
+            entries.push(RGSSArchiveEntry {
+                name: rel_str.replace('/', "\\").into(),
+                size,
+                offset: 0,
+                magic: 0,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        a.name
+            .to_ascii_uppercase()
+            .cmp(&b.name.to_ascii_uppercase())
+    });
+
+    for pair in entries.windows(2) {
+        if pair[0].name.eq_ignore_ascii_case(&pair[1].name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Case-insensitive filename collision: {} vs {}",
+                    pair[0].name.as_bstr(),
+                    pair[1].name.as_bstr()
+                ),
+            ));
+        }
+    }
+
+    Ok(entries)
+}
+
 fn perform_unpack(
     archive_path: &Path,
     out_dir: &Path,
@@ -436,6 +567,14 @@ fn perform_pack_from_dir(
     suppress: bool,
     colors: &TermColors,
 ) -> io::Result<()> {
+    let entries = scan_directory_entries(dir_path)?;
+    if entries.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("No packable files found in {}", dir_path.display()),
+        ));
+    }
+
     let mut archive = RGSSArchive {
         version: version_override.unwrap_or_else(|| {
             match archive_path.extension().and_then(OsStr::to_str) {
@@ -444,76 +583,9 @@ fn perform_pack_from_dir(
                 _ => 1,
             }
         }),
+        entries,
         ..RGSSArchive::default()
     };
-
-    for entry in WalkDir::new(dir_path)
-        .follow_links(true)
-        .sort_by_key(|e| e.file_name().to_ascii_uppercase())
-    {
-        let entry = entry.map_err(io::Error::other)?;
-        let file_name = entry.file_name().to_string_lossy();
-        if is_ignored_pack_file(&file_name) {
-            continue;
-        }
-
-        if entry.file_type().is_file() {
-            let rel_path = entry.path().strip_prefix(dir_path).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("Path prefix error: {e}"),
-                )
-            })?;
-            let rel_str = rel_path.to_str().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "Non-UTF-8 file path cannot be packed: {}",
-                        rel_path.display()
-                    ),
-                )
-            })?;
-            let size: u32 = entry.metadata()?.len().try_into().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("File {} exceeds 4GB RGSS limit", rel_path.display()),
-                )
-            })?;
-
-            archive.entries.push(RGSSArchiveEntry {
-                name: rel_str.replace('/', "\\").into(),
-                size,
-                offset: 0,
-                magic: 0,
-            });
-        }
-    }
-
-    if archive.entries.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("No packable files found in {}", dir_path.display()),
-        ));
-    }
-
-    archive.entries.sort_by(|a, b| {
-        a.name
-            .to_ascii_uppercase()
-            .cmp(&b.name.to_ascii_uppercase())
-    });
-
-    for pair in archive.entries.windows(2) {
-        if pair[0].name.eq_ignore_ascii_case(&pair[1].name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Case-insensitive filename collision: {} vs {}",
-                    pair[0].name.as_bstr(),
-                    pair[1].name.as_bstr()
-                ),
-            ));
-        }
-    }
 
     write_packed_archive(&mut archive, dir_path, archive_path, suppress, colors)
 }
@@ -525,32 +597,63 @@ fn perform_repack_with_template(
     suppress: bool,
     colors: &TermColors,
 ) -> io::Result<()> {
-    let mut archive = RGSSArchive::default();
+    let mut template = RGSSArchive::default();
     let mut file = BufReader::new(File::open(template_path)?);
-    archive.read_header(&mut file)?;
-    archive.read_entries(&mut file)?;
+    template.read_header(&mut file)?;
+    template.read_entries(&mut file)?;
 
-    for entry in &mut archive.entries {
-        let rel = entry.name.to_str_lossy().replace('\\', "/");
-        let disk_path = dir_path.join(&rel);
-        let meta = fs::metadata(&disk_path).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "Missing or unreadable template file {}: {e}",
-                    disk_path.display()
-                ),
-            )
-        })?;
-        entry.size = meta.len().try_into().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("File {} exceeds 4GB RGSS limit", disk_path.display()),
-            )
-        })?;
+    let disk_entries = scan_directory_entries(dir_path)?;
+    let mut disk_map = std::collections::HashMap::with_capacity(disk_entries.len());
+    for entry in &disk_entries {
+        disk_map.insert(entry.name.to_ascii_uppercase(), entry);
     }
 
-    write_packed_archive(&mut archive, dir_path, archive_path, suppress, colors)
+    let mut seen_upper = HashSet::with_capacity(template.entries.len());
+    let mut final_entries = Vec::with_capacity(disk_entries.len().max(template.entries.len()));
+
+    // 1. Preserve template order and original encryption keys for existing files
+    for mut tmpl_entry in template.entries {
+        let upper = tmpl_entry.name.to_ascii_uppercase();
+        if let Some(disk_entry) = disk_map.get(&upper) {
+            tmpl_entry.size = disk_entry.size;
+            seen_upper.insert(upper);
+            final_entries.push(tmpl_entry);
+        } else if !suppress {
+            eprintln!(
+                "{}Warning: Skipping template entry missing from disk: {}{}",
+                colors.warn,
+                tmpl_entry.name.as_bstr(),
+                colors.reset
+            );
+        }
+    }
+
+    // 2. Append any newly added files found in dir_path that weren't in the template
+    let mut added_count = 0usize;
+    for disk_entry in disk_entries {
+        let upper = disk_entry.name.to_ascii_uppercase();
+        if !seen_upper.contains(&upper) {
+            added_count += 1;
+            final_entries.push(disk_entry);
+        }
+    }
+
+    if final_entries.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("No packable files found in {}", dir_path.display()),
+        ));
+    }
+
+    if added_count > 0 && !suppress {
+        println!(
+            "{}Info:{} Appended {}{}{} new file(s) not present in template",
+            colors.accent, colors.reset, colors.ok, added_count, colors.reset
+        );
+    }
+
+    template.entries = final_entries;
+    write_packed_archive(&mut template, dir_path, archive_path, suppress, colors)
 }
 
 fn write_packed_archive(
