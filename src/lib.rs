@@ -84,7 +84,7 @@ impl TermColors {
 /// Blocks leading slashes, Windows drive letters, and `..` path traversal segments.
 #[must_use]
 pub fn is_safe_rel_path(rel_path: &[u8]) -> bool {
-    if rel_path.is_empty() {
+    if rel_path.is_empty() || rel_path.iter().any(|&b| b < 32) {
         return false;
     }
     if rel_path[0] == b'/' || rel_path[0] == b'\\' {
@@ -352,13 +352,17 @@ impl RGSSArchive {
     }
 
     pub fn write_header(&self, mut w: impl Write) -> io::Result<()> {
-        if !(1..=3).contains(&self.version) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                E_UNSUPPORTED_VERSION,
-            ));
-        }
-        w.write_all(&[b'R', b'G', b'S', b'S', b'A', b'D', b'\0', self.version])?;
+        let header_ver = match self.version {
+            1 | 2 => 1,
+            3 => 3,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    E_UNSUPPORTED_VERSION,
+                ));
+            }
+        };
+        w.write_all(&[b'R', b'G', b'S', b'S', b'A', b'D', b'\0', header_ver])?;
         Ok(())
     }
 
@@ -398,7 +402,7 @@ impl RGSSArchive {
 
             entry.offset = offset;
             entry.magic = magic;
-            w.write_all(&vec![0; entry.size as usize])?;
+            io::copy(&mut io::repeat(0).take(u64::from(entry.size)), &mut w)?;
 
             offset = offset.checked_add(entry.size).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "Archive exceeds 4GB limit")
