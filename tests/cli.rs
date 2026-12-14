@@ -93,7 +93,7 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
     assert!(!pack_stdout.contains("Game.rvproj2"));
     assert!(!pack_stdout.contains(".gitignore"));
 
-    // 2. Verify `list` formatted 5-column table output
+    // 2. Verify `list` formatted 5-column table output & summary footer
     let list_out = rgssd_cmd()
         .args(["list"])
         .arg(&archive_path)
@@ -107,10 +107,11 @@ fn test_pack_list_and_direct_drag_and_drop_unpack_v3() {
     let list_stdout = String::from_utf8_lossy(&list_out.stdout);
     assert!(
         list_stdout
-            .contains("Num   |Offset  |Name                                      |Size Bytes|Key")
+            .contains("Num|Offset  |Name                                      |      Size|Key")
     );
     assert!(list_stdout.contains("Data\\Actors.rvdata2"));
     assert!(list_stdout.contains("Graphics\\Titles\\Title.png"));
+    assert!(list_stdout.contains("Total: 2 files |"));
 
     // 3. Direct drag-and-drop invocation (`rgssd <archive> -p`) extracts into archive's directory
     let dnd_out = rgssd_cmd().arg(&archive_path).arg("-p").output().unwrap();
@@ -162,15 +163,15 @@ fn test_unpack_subcommand_relative_and_regex_filter() {
         .output()
         .unwrap();
     assert!(pack_out.status.success());
-    // Banner prints, per-file `[1/2] Pack` lines are suppressed
-    assert!(!String::from_utf8_lossy(&pack_out.stdout).contains("[1/2] Pack"));
+    // Quiet mode suppresses both banner and per-file lines
+    assert!(pack_out.stdout.is_empty());
 
     // Unpack with relative output folder (`extracted` -> resolved relative to `work_dir`)
-    // and regex filter matching only `.png`
+    // and regex filter matching only `.png` via `-f`
     let unpack_out = rgssd_cmd()
         .args(["unpack"])
         .arg(&archive_path)
-        .args(["extracted", "\\.png$", "-p"])
+        .args(["extracted", "-f", "\\.png$", "-p"])
         .output()
         .unwrap();
     assert!(
